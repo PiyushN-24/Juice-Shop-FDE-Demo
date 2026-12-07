@@ -1,170 +1,92 @@
 # Juice Shop FDE Product Assistant
 
-**A client-facing proof of concept for grounded product and pricing support**
+A local proof-of-concept showing how to embed a grounded AI product and pricing assistant into an existing storefront without letting an LLM invent prices.
 
-## 1. Executive Summary
+Built on top of **OWASP Juice Shop**, this project pairs a **FastAPI** backend and **ChromaDB** vector index with an **Angular** storefront widget. Rather than letting Gemini generate numbers from memory, the API retrieves matching catalog items and returns `price` and `deluxePrice` directly from validated source records.
 
-Product specifications and prices are often spread across storefronts,
-spreadsheets, and internal systems, leaving sales and support teams to search
-manually. This proof of concept (PoC) adds an API-first AI assistant to OWASP
-Juice Shop that retrieves product context from the live catalog and answers
-product questions through a FastAPI service.
+> **Security note:** OWASP Juice Shop is intentionally vulnerable for security training. Keep this demo local—do not deploy it as a public storefront.
 
-The assistant indexes Juice Shop product records in ChromaDB, uses Google
-Gemini embeddings to retrieve relevant records, and uses Gemini to produce a
-concise, scoped answer. Product and pricing fields in the API response come
-from the indexed catalog records, not generated prose. The included Angular
-widget demonstrates how an existing storefront can call the API.
+---
 
-> **PoC scope:** This implementation uses the Juice Shop product API as its
-> source of truth. It is a local integration demonstration, not a production
-> commerce assistant. OWASP Juice Shop is intentionally insecure; do not expose
-> this application or its infrastructure as a production storefront.
+## How It Works
 
-## 2. Architecture & Request Flow
+Catalog ingestion and user queries are separated into two paths:
 
-The catalog is fetched and indexed as a separate ingestion step. At request
-time, the assistant embeds the question, retrieves relevant product records,
-and only then asks Gemini to draft a response. The API validates the generated
-draft and returns product data from the retrieved records.
+1. **Ingestion (`ingest.py`):** Pulls live records from Juice Shop's `GET /api/Products`, validates them with Pydantic, embeds product text with `gemini-embedding-001` (768 dimensions), and stores the full product JSON as metadata in ChromaDB.
+2. **Query (`POST /api/assistant`):** Embeds the user's question, runs a similarity search, and discards anything with a cosine distance above `0.65`. If nothing passes that threshold, the API immediately returns a fixed refusal without calling the generation model. Otherwise, `gemini-3.5-flash-lite` drafts a short answer while numeric prices are attached directly from the retrieved catalog metadata.
 
 ```mermaid
 flowchart LR
-  subgraph Ingestion["Catalog ingestion (run after catalog changes)"]
-    SHOP["Juice Shop<br/>GET /api/Products"] --> FETCH["ingest.py<br/>fetch and validate"]
-    FETCH --> DOC["Product documents<br/>name, description, prices"]
-    FETCH --> META["Validated product metadata<br/>product_json"]
-    DOC --> EMBED["Gemini embeddings<br/>gemini-embedding-001"]
-    EMBED --> STORE[("ChromaDB<br/>persistent Docker volume")]
-    META --> STORE
+  subgraph Ingestion["1. Catalog Ingestion"]
+    SHOP["Juice Shop<br/>GET /api/Products"] --> FETCH["ingest.py"]
+    FETCH --> EMBED["gemini-embedding-001"]
+    EMBED --> STORE[("ChromaDB<br/>Docker volume")]
   end
 
-  subgraph Runtime["Assistant request"]
-    CLIENT["Storefront widget or API client"] --> API["FastAPI<br/>POST /api/assistant"]
-    API --> VALIDATE["Pydantic<br/>AssistantRequest"]
-    VALIDATE --> QEMBED["Embed question<br/>RETRIEVAL_QUERY"]
-    QEMBED --> GEMINIEMBED["Google Gemini API<br/>gemini-embedding-001"]
-    GEMINIEMBED --> SEARCH["ChromaDB similarity search"]
+  subgraph Runtime["2. Query Runtime"]
+    CLIENT["Angular Widget / Client"] --> API["FastAPI<br/>POST /api/assistant"]
+    API --> SEARCH["ChromaDB Search<br/>(top 5, cosine ≤ 0.65)"]
     STORE --> SEARCH
-    SEARCH --> FILTER["Top 5 candidates<br/>cosine distance ≤ 0.65"]
-    FILTER -->|No relevant products| REFUSE["Fixed product-scope refusal"]
-    FILTER -->|Relevant products| GENERATE["Draft grounded answer"]
-    GENERATE --> GEMINIGEN["Google Gemini API<br/>gemini-3.5-flash-lite"]
-    GEMINIGEN --> DRAFT["Pydantic<br/>AssistantDraft"]
-    DRAFT --> GUARD["Validate product IDs<br/>against retrieved records"]
-    GUARD --> RESPONSE["AssistantResponse<br/>answer + catalog products"]
-    REFUSE --> RESPONSE
-    RESPONSE --> CLIENT
+    SEARCH -->|No match| REFUSE["Fixed scope refusal"]
+    SEARCH -->|Match found| GEN["gemini-3.5-flash-lite<br/>(structured draft)"]
+    GEN --> GUARD["ID check + attach<br/>catalog price metadata"]
+    GUARD --> RES["AssistantResponse"]
+    REFUSE --> RES
+    RES --> CLIENT
   end
 ```
 
-### Request and pricing controls
+---
 
-- The ingestion command reads Juice Shop's `GET /api/Products` response,
-  validates each product, and stores both an embedding document and the
-  validated product JSON as ChromaDB metadata.
-- Embeddings use `gemini-embedding-001` with 768 dimensions. Retrieval returns
-  at most five records and discards results whose cosine distance is greater
-  than `0.65`.
-- The answer model receives the question and retrieved product context. Its
-  structured draft is validated, and any product ID it returns must belong to
-  the retrieved set.
-- The model is instructed not to provide numeric prices in its prose. The
-  response's `price` and `deluxePrice` fields are copied from the indexed
-  product metadata. They are a catalog snapshot: rerun ingestion after source
-  prices or product details change.
-- A query with no relevant records receives a fixed refusal without an answer
-  generation call. This reduces unsupported answers; it is not a guarantee
-  against every model error.
+## Design Trade-Offs & Guardrails
 
-## 3. Key FDE Design Decisions
+* **Prices come from metadata, not prose:** Asking an LLM to repeat prices in free text is an easy way to ship subtle rounding or hallucination bugs. The prompt instructs Gemini to avoid numeric prices in its prose, and the API attaches `price` and `deluxePrice` straight from the indexed JSON.
+* **Strict ID validation:** Gemini outputs a structured `AssistantDraft` containing `product_ids`. Before responding, FastAPI verifies every returned ID exists in the retrieved ChromaDB candidates.
+* **Threshold gating (`0.65`):** Off-topic or unsupported questions fail fast at the vector search step instead of burning generation tokens or forcing the model to guess.
+* **Decoupled adapter design:** Catalog fetching (`catalog.py`), vector storage (`vector_store.py`), schemas (`schemas.py`), and the Angular widget live in separate modules so the Juice Shop source can be swapped for a real ERP/CRM catalog later.
 
-### Ground prices in source data
+---
 
-Pricing is returned in typed product fields from the indexed Juice Shop
-records, rather than copied from generated text. The answer model is instructed
-to leave numeric prices to those fields, and the API rejects product IDs that
-were not retrieved. The index must be refreshed when the source catalog
-changes.
+## Project Structure
 
-### Make the integration contract explicit
-
-Pydantic validates incoming questions, catalog records, the model's internal
-draft, and the public response. This keeps the API contract inspectable in
-FastAPI's OpenAPI documentation and gives downstream clients stable field
-types.
-
-### Keep the PoC modular
-
-Catalog access, indexing and retrieval, request/response schemas, API routes,
-and the Angular client are separated. A deployment can replace the catalog
-adapter or add enterprise integrations without coupling them to the widget.
-
-### Keep model scope narrow
-
-The model is given retrieved product context rather than asked to answer from
-general knowledge. Low-relevance queries are refused, and the internal
-structured draft distinguishes out-of-scope questions from questions the
-catalog cannot answer.
-
-## 4. Project Structure
-
-PoC-specific files and integration points are shown below; the rest of the
-existing Juice Shop application source is omitted.
+Only PoC-specific files and modified Juice Shop integration points are listed below:
 
 ```text
 .
 ├── .gitignore
 ├── README.md
-├── package.json
-├── package-lock.json
 ├── fde_assistant/
-│   ├── README.md
 │   ├── __init__.py
-│   ├── catalog.py
-│   ├── docker-compose.yml
-│   ├── ingest.py
-│   ├── main.py
+│   ├── catalog.py          # Fetches and normalizes Juice Shop products
+│   ├── docker-compose.yml  # Local ChromaDB service
+│   ├── ingest.py           # CLI script to embed & upsert catalog snapshot
+│   ├── main.py             # FastAPI app and routes
 │   ├── requirements.txt
-│   ├── schemas.py
-│   ├── test_api.py
-│   └── vector_store.py
+│   ├── schemas.py          # Pydantic request/response/draft contracts
+│   ├── test_api.py         # Unit tests with mocked external calls
+│   └── vector_store.py     # ChromaDB indexing & similarity search
 └── frontend/src/
     ├── app/
-    │   ├── Services/
-    │   │   ├── ai-assistant.service.spec.ts
-    │   │   └── ai-assistant.service.ts
-    │   ├── ai-assistant-widget/
-    │   │   ├── ai-assistant-widget.component.html
-    │   │   ├── ai-assistant-widget.component.scss
-    │   │   ├── ai-assistant-widget.component.spec.ts
-    │   │   └── ai-assistant-widget.component.ts
-    │   ├── app.component.html
-    │   └── app.component.ts
+    │   ├── Services/ai-assistant.service.ts
+    │   └── ai-assistant-widget/
     └── environments/
-        ├── environment.dev.ts
-        ├── environment.prod.ts
-        └── environment.ts
 ```
 
-The root `.env.gemini` file is created locally and excluded by `.gitignore`;
-it is not part of the tracked project tree.
+---
 
-## 5. Quickstart & Local Setup
+## Local Setup
 
 ### Prerequisites
+* Node.js & npm (compatible with Juice Shop's `package.json`)
+* Python 3.10+
+* Docker & Docker Compose
+* A Google Gemini API key
 
-- Git
-- Node.js and npm versions supported by the Juice Shop `package.json`
-- Python and pip
-- Docker Engine with Docker Compose
-- A Google Gemini API key with access to the configured embedding and
-  generation models
+### 1. Install dependencies
 
-### Clone and install
-
+**Windows (PowerShell):**
 ```powershell
-git clone https://github.com/PiyushN-24/Juice-Shop-FDE-Demo.git
+git clone [https://github.com/PiyushN-24/Juice-Shop-FDE-Demo.git](https://github.com/PiyushN-24/Juice-Shop-FDE-Demo.git)
 cd Juice-Shop-FDE-Demo
 npm ci
 
@@ -174,174 +96,83 @@ python -m pip install --upgrade pip
 python -m pip install -r fde_assistant\requirements.txt
 ```
 
-On macOS or Linux, create and activate the virtual environment with:
-
+**macOS / Linux:**
 ```bash
+git clone [https://github.com/PiyushN-24/Juice-Shop-FDE-Demo.git](https://github.com/PiyushN-24/Juice-Shop-FDE-Demo.git)
+cd Juice-Shop-FDE-Demo
+npm ci
+
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r fde_assistant/requirements.txt
 ```
 
-### Configure Gemini and local services
+### 2. Configure `.env.gemini`
 
-Create `.env.gemini` in the repository root. `GEMINI_API_KEY` is preferred;
-`API_KEY` is also accepted for existing local configurations.
+Create `.env.gemini` in the repository root (already listed in `.gitignore`—never commit real keys):
 
 ```dotenv
-GEMINI_API_KEY=replace_with_your_Gemini_API_key
-JUICE_SHOP_API_URL=http://127.0.0.1:3000/api/Products
+GEMINI_API_KEY=your_gemini_api_key_here
+JUICE_SHOP_API_URL=[http://127.0.0.1:3000/api/Products](http://127.0.0.1:3000/api/Products)
 CHROMA_HOST=127.0.0.1
 CHROMA_PORT=8001
 ```
 
-Keep the real API key out of source control, screenshots, logs, and client-side
-configuration. The root `.gitignore` already excludes `.env.gemini`. The
-assistant loads it on the server; the Angular widget never receives the key.
+### 3. Run the stack
 
-Start the services in separate terminals, from the repository root:
+Open four terminals from the repo root:
 
-**Terminal 1 — Juice Shop**
+1. **Start Juice Shop** (`http://localhost:3000`):
+   ```powershell
+   npm start
+   ```
+2. **Start ChromaDB** (`127.0.0.1:8001`, persisted in `chroma_data`):
+   ```powershell
+   docker compose -f fde_assistant\docker-compose.yml up -d
+   ```
+3. **Index the catalog** (re-run whenever products or prices change):
+   ```powershell
+   python -B -m fde_assistant.ingest
+   ```
+4. **Start FastAPI** (`http://127.0.0.1:8000`, OpenAPI docs at `/docs`):
+   ```powershell
+   python -B -m uvicorn fde_assistant.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
 
-```powershell
-npm start
-```
+> **Note on CORS:** Local CORS allows `localhost` and `127.0.0.1` on ports `3000` and `4200`. Update the allowlist in `main.py` and Angular's `environment.ts` if running on custom ports.
 
-The storefront and product API are served at `http://localhost:3000`.
-
-**Terminal 2 — ChromaDB**
-
-```powershell
-docker compose -f fde_assistant\docker-compose.yml up -d
-```
-
-ChromaDB is bound to `127.0.0.1:8001`; its data is stored in the persistent
-Docker volume `chroma_data`.
-
-**Terminal 3 — Index the current catalog**
-
-Run this after Juice Shop and ChromaDB are available, and again whenever the
-source catalog changes:
+### Running Tests & Cleanup
 
 ```powershell
-python -B -m fde_assistant.ingest
-```
-
-The command fetches the configured Juice Shop product endpoint, validates the
-records, generates embeddings, and upserts the current products into ChromaDB.
-It also removes stale product IDs from the collection.
-
-**Terminal 4 — FastAPI**
-
-```powershell
-python -B -m uvicorn fde_assistant.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-The API is available at `http://127.0.0.1:8000`. Interactive OpenAPI docs are
-at <http://127.0.0.1:8000/docs>. The included storefront widget is available
-from Juice Shop and calls the assistant at `http://localhost:8000`.
-
-The local CORS allowlist includes `localhost` and `127.0.0.1` on ports `3000`
-and `4200`. The Angular environment files currently point to
-`http://localhost:8000`; update the frontend API URL and the backend CORS
-allowlist for any other deployment origin.
-
-### Run the tests
-
-The assistant tests mock external Gemini, ChromaDB, and Juice Shop calls:
-
-```powershell
+# Run unit tests (mocks Gemini, ChromaDB, and Juice Shop)
 python -B -m unittest discover -s fde_assistant -p "test_*.py" -v
-```
 
-### Stop ChromaDB
-
-```powershell
+# Stop ChromaDB (keeps indexed volume; add -v to wipe data)
 docker compose -f fde_assistant\docker-compose.yml down
 ```
 
-This keeps the `chroma_data` volume. Use `down -v` only when intentionally
-removing the persisted index.
+---
 
-## 6. API Usage & Examples
+## API Reference
 
-Base URL: `http://127.0.0.1:8000`. `curl.exe` is shown so the commands work in
-Windows PowerShell without invoking its `curl` alias.
+Base URL: `http://127.0.0.1:8000` *(Examples use `curl.exe` for Windows PowerShell compatibility).*
 
-### `GET /health`
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/health` | `GET` | Liveness check (`{"status":"ok"}`). |
+| `/api/products` | `GET` | Live proxy to `JUICE_SHOP_API_URL`. |
+| `/api/assistant` | `POST` | Embeds `question` (1–2,000 chars), retrieves matches, and returns grounded product data. |
 
-Checks that the FastAPI process responds. It does not check Gemini, ChromaDB,
-or the Juice Shop dependency.
+**Status codes:** `200` for valid responses (including out-of-scope refusals where `answerable: false`), `422` for malformed requests, `502` on upstream Gemini errors or invalid structured output, and `503` if ChromaDB, catalog data, or API keys are unavailable.
 
-```powershell
-curl.exe -sS http://127.0.0.1:8000/health
-```
-
-```json
-{"status":"ok"}
-```
-
-### `GET /api/products`
-
-Fetches the current catalog from `JUICE_SHOP_API_URL` rather than reading the
-ChromaDB snapshot.
+### Example: Product & Pricing Query
 
 ```powershell
-curl.exe -sS http://127.0.0.1:8000/api/products
+curl.exe -sS -X POST [http://127.0.0.1:8000/api/assistant](http://127.0.0.1:8000/api/assistant) `
+  -H "Content-Type: application/json" `
+  --data-raw '{"question":"What is the price of Apple Juice (1000ml)?"}'
 ```
-
-Example item from the returned product array:
-
-```json
-{
-  "id": 1,
-  "name": "Apple Juice (1000ml)",
-  "description": "The all-time classic.",
-  "price": "1.99",
-  "deluxePrice": "0.99",
-  "image": "apple_juice.jpg"
-}
-```
-
-### `POST /api/assistant` — product inquiry
-
-`AssistantRequest.question` is a trimmed string with a maximum length of 2,000
-characters.
-
-```powershell
-curl.exe -sS -X POST http://127.0.0.1:8000/api/assistant -H "Content-Type: application/json" --data-raw '{"question":"Tell me about Apple Juice (1000ml)."}'
-```
-
-Example response:
-
-```json
-{
-  "answer": "Apple Juice (1000ml) is described as \"The all-time classic.\"",
-  "products": [
-    {
-      "id": 1,
-      "name": "Apple Juice (1000ml)",
-      "description": "The all-time classic.",
-      "price": "1.99",
-      "deluxePrice": "0.99",
-      "image": "apple_juice.jpg"
-    }
-  ],
-  "answerable": true
-}
-```
-
-### `POST /api/assistant` — pricing inquiry
-
-Numeric prices are returned in the `products` fields, not generated in the
-answer text. Juice Shop's product schema does not specify a currency, so the
-assistant does not infer or append one.
-
-```powershell
-curl.exe -sS -X POST http://127.0.0.1:8000/api/assistant -H "Content-Type: application/json" --data-raw '{"question":"What is the price of Apple Juice (1000ml)?"}'
-```
-
-Example response:
 
 ```json
 {
@@ -359,57 +190,14 @@ Example response:
   "answerable": true
 }
 ```
+*(Note: Juice Shop's schema does not store currency codes, so prices serialize as decimal strings without an inferred currency symbol.)*
 
-The answer text is model-generated and can vary; product fields and prices in
-the examples reflect the catalog record. Decimal prices serialize as JSON
-strings. `deluxePrice` is the JSON alias for the Pydantic `deluxe_price` field.
+---
 
-### Pydantic contracts
+## Next Steps for Production
 
-| Model | Fields and validation | Used for |
-| --- | --- | --- |
-| `Product` | `id: int`, `name: str`, `description: str`, `price: Decimal`, `deluxe_price: Decimal` (JSON alias `deluxePrice`), `image: str`. Both prices must be non-negative and have no more than two decimal places. | Validating source records and returning product data. |
-| `AssistantRequest` | `question: str`, whitespace stripped, length 1–2,000. | Validating `POST /api/assistant`. |
-| `AssistantDraft` | `answer: str`, `product_ids: list[int]`, `answerable: bool`, `in_scope: bool`. | Validating Gemini's internal structured output; not returned directly. |
-| `AssistantResponse` | `answer: str`, `products: list[Product]`, `answerable: bool`. | Validating the public assistant response. |
-
-### Endpoints and errors
-
-| Endpoint | Behavior |
-| --- | --- |
-| `GET /health` | Returns `{"status":"ok"}` when the API process is responsive. |
-| `GET /api/products` | Returns the current Juice Shop catalog. |
-| `POST /api/assistant` | Retrieves relevant indexed products and returns a grounded response. |
-
-Invalid request bodies return `422`. Missing Gemini configuration, unavailable
-ChromaDB, or unavailable catalog data return `503`. Gemini service errors or
-invalid model output return `502`. A question with no relevant product matches
-returns `200` with the fixed product-scope refusal, an empty `products` array,
-and `answerable: false`.
-
-## 7. Production Readiness Roadmap
-
-- **Connect authoritative enterprise systems:** Replace the demo Juice Shop
-  source with approved product catalog, pricing, CRM, or ERP APIs, with clear
-  ownership and field-level provenance.
-- **Guarantee freshness:** Add scheduled or event-driven incremental indexing,
-  versioned catalog snapshots, and explicit handling for price changes,
-  deleted products, and stale records.
-- **Harden deployment and access:** Add authentication and authorization,
-  tenant isolation where applicable, managed secrets, TLS, private networking,
-  deployment-specific frontend configuration, and a production CORS allowlist.
-- **Protect service capacity and spend:** Add rate limits, request-size limits,
-  quotas, timeouts, retry policies, and Gemini usage budgets.
-- **Add observability:** Instrument structured logs, metrics, traces, request
-  correlation IDs, retrieval scores, latency, and upstream dependency failures.
-  Avoid logging secrets or unnecessary customer data.
-- **Build automated quality gates:** Evaluate product retrieval, exact price
-  field consistency, unsupported-question refusal, out-of-scope prompts, and
-  prompt-injection resistance. Run these checks in CI against reviewed test
-  catalogs and model-version changes.
-- **Operationalize the service:** Package and deploy the API and ChromaDB with
-  health/readiness checks, backups, retention policies, dependency pinning,
-  capacity planning, and a documented rollback process.
-
-Until these controls and an approved production data source are in place, use
-this implementation only as a local or controlled PoC.
+To take this from a local FDE demo to a client deployment, I would prioritize four upgrades:
+* **Webhook-driven catalog sync:** Replace manual `ingest.py` runs with event-driven updates triggered on ERP/catalog price changes.
+* **Automated eval suite:** Run CI regression tests measuring retrieval recall, price field accuracy, and refusal rates on out-of-scope or prompt-injection queries.
+* **Auth & rate limiting:** Put the API behind gateway authentication, tenant isolation, and per-user token budgets.
+* **Telemetry:** Log retrieval cosine distances, latency, and refusal rates with OpenTelemetry to tune the `0.65` threshold against real user queries.
