@@ -70,5 +70,6 @@ config/*.yml
 # Misc
 .playwright-mcp/
 cypress/screenshots/
-
 .env.gemini
+__pycache__/
+*.py[cod]

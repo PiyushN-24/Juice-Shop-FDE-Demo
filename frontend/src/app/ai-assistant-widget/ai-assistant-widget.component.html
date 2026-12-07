@@ -1,0 +1,56 @@
+<button
+  type="button"
+  class="assistant-launcher"
+  aria-label="Open product assistant"
+  [attr.aria-expanded]="isOpen()"
+  (click)="toggle()">
+  <mat-icon>{{ isOpen() ? 'close' : 'chat' }}</mat-icon>
+</button>
+
+@if (isOpen()) {
+  <section class="assistant-panel" role="dialog" aria-labelledby="assistant-title">
+    <header class="assistant-header">
+      <div>
+        <h2 id="assistant-title">Product assistant</h2>
+        <p>Answers based on the Juice Shop catalog</p>
+      </div>
+      <button type="button" class="close-button" aria-label="Close product assistant" (click)="toggle()">
+        <mat-icon>close</mat-icon>
+      </button>
+    </header>
+
+    <div class="assistant-messages" role="log" aria-live="polite">
+      @for (message of messages(); track $index) {
+        <article class="message" [class.user-message]="message.role === 'user'">
+          <p>{{ message.content }}</p>
+          @for (product of message.products ?? []; track product.id) {
+            <div class="product-result">
+              <strong>{{ product.name }}</strong>
+              <p>{{ product.description }}</p>
+              <span>Price: {{ product.price }}</span>
+              <span>Deluxe price: {{ product.deluxePrice }}</span>
+            </div>
+          }
+        </article>
+      }
+      @if (sending()) {
+        <p class="thinking" aria-label="Assistant is thinking">Thinking…</p>
+      }
+    </div>
+
+    <form class="assistant-input" (ngSubmit)="send()">
+      <textarea
+        aria-label="Ask about Juice Shop products"
+        name="question"
+        placeholder="Ask about a product or price"
+        rows="1"
+        [ngModel]="question()"
+        (ngModelChange)="question.set($event)"
+        (keydown.enter)="onEnter($event)"
+        [disabled]="sending()"></textarea>
+      <button type="submit" aria-label="Send question" [disabled]="sending() || !question().trim()">
+        <mat-icon>send</mat-icon>
+      </button>
+    </form>
+  </section>
+}

@@ -1,0 +1,174 @@
+@use '../../styles/variables' as *;
+
+:host {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 1200;
+  font-family: inherit;
+}
+
+.assistant-launcher,
+.close-button,
+.assistant-input button {
+  display: grid;
+  place-items: center;
+  border: 0;
+  cursor: pointer;
+}
+
+.assistant-launcher {
+  width: 58px;
+  height: 58px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--theme-primary, #4f378b);
+  color: #fff;
+  box-shadow: 0 3px 12px rgb(0 0 0 / 25%);
+
+  mat-icon {
+    width: 26px;
+    height: 26px;
+    font-size: 26px;
+  }
+}
+
+.assistant-panel {
+  position: absolute;
+  right: 0;
+  bottom: 70px;
+  display: flex;
+  flex-direction: column;
+  width: min(360px, calc(100vw - 32px));
+  height: min(500px, calc(100vh - 112px));
+  overflow: hidden;
+  border: 1px solid var(--theme-background-darkest, #ccc);
+  border-radius: 16px;
+  background: var(--theme-background-lighter, #fff);
+  color: var(--theme-text, #222);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 25%);
+}
+
+.assistant-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: $space-s $space-m;
+  background: var(--theme-primary, #4f378b);
+  color: #fff;
+
+  h2,
+  p {
+    margin: 0;
+  }
+
+  h2 {
+    font-size: 1rem;
+  }
+
+  p {
+    margin-top: $space-2xs;
+    font-size: 0.8rem;
+  }
+}
+
+.close-button {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+}
+
+.assistant-messages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: $space-s;
+  padding: $space-m;
+  overflow-y: auto;
+}
+
+.message {
+  align-self: flex-start;
+  max-width: 90%;
+  padding: $space-s $space-xs;
+  border-radius: 12px;
+  background: var(--theme-background-darkest, #eee);
+  overflow-wrap: anywhere;
+
+  > p {
+    margin: 0;
+    white-space: pre-wrap;
+  }
+}
+
+.user-message {
+  align-self: flex-end;
+  background: var(--theme-primary-fade-10, #eee8ff);
+}
+
+.product-result {
+  display: grid;
+  gap: $space-2xs;
+  margin-top: $space-s;
+  padding-top: $space-xs;
+  border-top: 1px solid var(--theme-background-darkest, #ccc);
+  font-size: 0.85rem;
+
+  p {
+    margin: 0;
+  }
+}
+
+.thinking {
+  margin: 0;
+  color: var(--theme-secondary, #666);
+  font-size: 0.9rem;
+}
+
+.assistant-input {
+  display: flex;
+  align-items: end;
+  gap: $space-xs;
+  padding: $space-s;
+  border-top: 1px solid var(--theme-background-darkest, #ccc);
+}
+
+.assistant-input textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 100px;
+  padding: $space-s;
+  resize: vertical;
+  border: 1px solid var(--theme-background-darkest, #ccc);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.assistant-input button {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  place-items: center;
+  border: 0;
+  border-radius: 10px;
+  background: var(--theme-primary, #4f378b);
+  color: #fff;
+  cursor: pointer;
+}
+
+.assistant-input button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+@media (max-width: 480px) {
+  :host {
+    right: 12px;
+    bottom: 12px;
+  }
+}

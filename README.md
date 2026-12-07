@@ -1,246 +1,415 @@
-# ![Juice Shop Logo](https://raw.githubusercontent.com/juice-shop/juice-shop/master/frontend/src/assets/public/images/JuiceShop_Logo_100px.png) OWASP Juice Shop
+# Juice Shop FDE Product Assistant
 
-[![OWASP Flagship](https://img.shields.io/badge/owasp-flagship%20project-48A646.svg)](https://owasp.org/projects/#sec-flagships)
-[![GitHub release](https://img.shields.io/github/release/juice-shop/juice-shop.svg)](https://github.com/juice-shop/juice-shop/releases/latest)
-[![Twitter Follow](https://img.shields.io/twitter/follow/owasp_juiceshop.svg?style=social&label=Follow)](https://twitter.com/owasp_juiceshop)
-[![Subreddit subscribers](https://img.shields.io/reddit/subreddit-subscribers/owasp_juiceshop?style=social)](https://reddit.com/r/owasp_juiceshop)
+**A client-facing proof of concept for grounded product and pricing support**
 
-[![CI/CD Pipeline](https://github.com/juice-shop/juice-shop/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/juice-shop/juice-shop/actions/workflows/ci.yml)
-[![Release Pipeline](https://github.com/juice-shop/juice-shop/actions/workflows/release.yml/badge.svg)](https://github.com/juice-shop/juice-shop/actions/workflows/release.yml)
-[![Coverage Status](https://coveralls.io/repos/github/juice-shop/juice-shop/badge.svg?branch=develop)](https://coveralls.io/github/juice-shop/juice-shop?branch=develop)
-[![Cypress tests](https://img.shields.io/endpoint?url=https://dashboard.cypress.io/badge/simple/3hrkhu/develop&style=flat&logo=cypress)](https://dashboard.cypress.io/projects/3hrkhu/runs)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/223/badge)](https://www.bestpractices.dev/projects/223)
-![GitHub stars](https://img.shields.io/github/stars/juice-shop/juice-shop.svg?label=GitHub%20%E2%98%85&style=flat)
-[![Static Badge](https://img.shields.io/badge/OWASP-Code_of_Conduct-blue)](CODE_OF_CONDUCT.md)
+## 1. Executive Summary
 
-> [The most trustworthy online shop out there.](https://twitter.com/dschadow/status/706781693504589824)
-> ([@dschadow](https://github.com/dschadow)) —
-> [The best juice shop on the whole internet!](https://twitter.com/shehackspurple/status/907335357775085568)
-> ([@shehackspurple](https://twitter.com/shehackspurple)) —
-> [Actually the most bug-free vulnerable application in existence!](https://youtu.be/TXAztSpYpvE?t=26m35s)
-> ([@vanderaj](https://twitter.com/vanderaj)) —
-> [First you 😂😂then you 😢](https://twitter.com/kramse/status/1073168529405472768)
-> ([@kramse](https://twitter.com/kramse)) —
-> [But this doesn't have anything to do with juice.](https://twitter.com/coderPatros/status/1199268774626488320)
-> ([@coderPatros' wife](https://twitter.com/coderPatros))
+Product specifications and prices are often spread across storefronts,
+spreadsheets, and internal systems, leaving sales and support teams to search
+manually. This proof of concept (PoC) adds an API-first AI assistant to OWASP
+Juice Shop that retrieves product context from the live catalog and answers
+product questions through a FastAPI service.
 
-OWASP Juice Shop is probably the most modern and sophisticated insecure web application! It can be used in security
-trainings, awareness demos, CTFs and as a guinea pig for security tools! Juice Shop encompasses vulnerabilities from the
-entire
-[OWASP Top Ten](https://owasp.org/www-project-top-ten) along with many other security flaws found in real-world
-applications!
+The assistant indexes Juice Shop product records in ChromaDB, uses Google
+Gemini embeddings to retrieve relevant records, and uses Gemini to produce a
+concise, scoped answer. Product and pricing fields in the API response come
+from the indexed catalog records, not generated prose. The included Angular
+widget demonstrates how an existing storefront can call the API.
 
-![Juice Shop Screenshot Slideshow](screenshots/slideshow.gif)
+> **PoC scope:** This implementation uses the Juice Shop product API as its
+> source of truth. It is a local integration demonstration, not a production
+> commerce assistant. OWASP Juice Shop is intentionally insecure; do not expose
+> this application or its infrastructure as a production storefront.
 
-For a detailed introduction, full list of features and architecture overview please visit the official project page:
-<https://owasp-juice.shop>
+## 2. Architecture & Request Flow
 
-## Table of contents
+The catalog is fetched and indexed as a separate ingestion step. At request
+time, the assistant embeds the question, retrieves relevant product records,
+and only then asks Gemini to draft a response. The API validates the generated
+draft and returns product data from the retrieved records.
 
-- [Setup](#setup)
-    - [From Sources](#from-sources)
-    - [Packaged Distributions](#packaged-distributions)
-    - [Docker Container](#docker-container)
-    - [Vagrant](#vagrant)
-- [Demo](#demo)
-- [Documentation](#documentation)
-    - [Node.js version compatibility](#nodejs-version-compatibility)
-    - [Troubleshooting](#troubleshooting)
-    - [Official companion guide](#official-companion-guide)
-- [Contributing](#contributing)
-- [References](#references)
-- [Merchandise](#merchandise)
-- [Donations](#donations)
-- [Contributors](#contributors)
-- [Licensing](#licensing)
+```mermaid
+flowchart LR
+  subgraph Ingestion["Catalog ingestion (run after catalog changes)"]
+    SHOP["Juice Shop<br/>GET /api/Products"] --> FETCH["ingest.py<br/>fetch and validate"]
+    FETCH --> DOC["Product documents<br/>name, description, prices"]
+    FETCH --> META["Validated product metadata<br/>product_json"]
+    DOC --> EMBED["Gemini embeddings<br/>gemini-embedding-001"]
+    EMBED --> STORE[("ChromaDB<br/>persistent Docker volume")]
+    META --> STORE
+  end
 
-## Setup
+  subgraph Runtime["Assistant request"]
+    CLIENT["Storefront widget or API client"] --> API["FastAPI<br/>POST /api/assistant"]
+    API --> VALIDATE["Pydantic<br/>AssistantRequest"]
+    VALIDATE --> QEMBED["Embed question<br/>RETRIEVAL_QUERY"]
+    QEMBED --> GEMINIEMBED["Google Gemini API<br/>gemini-embedding-001"]
+    GEMINIEMBED --> SEARCH["ChromaDB similarity search"]
+    STORE --> SEARCH
+    SEARCH --> FILTER["Top 5 candidates<br/>cosine distance ≤ 0.65"]
+    FILTER -->|No relevant products| REFUSE["Fixed product-scope refusal"]
+    FILTER -->|Relevant products| GENERATE["Draft grounded answer"]
+    GENERATE --> GEMINIGEN["Google Gemini API<br/>gemini-3.5-flash-lite"]
+    GEMINIGEN --> DRAFT["Pydantic<br/>AssistantDraft"]
+    DRAFT --> GUARD["Validate product IDs<br/>against retrieved records"]
+    GUARD --> RESPONSE["AssistantResponse<br/>answer + catalog products"]
+    REFUSE --> RESPONSE
+    RESPONSE --> CLIENT
+  end
+```
 
-> You can find some less common installation variations as well as instructions to run Juice Shop on a variety of cloud computing providers in
-> [the _Running OWASP Juice Shop_ documentation](https://pwning.owasp-juice.shop/companion-guide/latest/part1/running.html).
+### Request and pricing controls
 
-> Some challenges require an AI/LLM provider to work properly. Check the
-> [_Setting up external dependencies_ documentation](https://pwning.owasp-juice.shop/companion-guide/snapshot/part1/running.html#_setting_up_external_dependencies)
-> for instructions on configuring local or cloud-based AI providers.
+- The ingestion command reads Juice Shop's `GET /api/Products` response,
+  validates each product, and stores both an embedding document and the
+  validated product JSON as ChromaDB metadata.
+- Embeddings use `gemini-embedding-001` with 768 dimensions. Retrieval returns
+  at most five records and discards results whose cosine distance is greater
+  than `0.65`.
+- The answer model receives the question and retrieved product context. Its
+  structured draft is validated, and any product ID it returns must belong to
+  the retrieved set.
+- The model is instructed not to provide numeric prices in its prose. The
+  response's `price` and `deluxePrice` fields are copied from the indexed
+  product metadata. They are a catalog snapshot: rerun ingestion after source
+  prices or product details change.
+- A query with no relevant records receives a fixed refusal without an answer
+  generation call. This reduces unsupported answers; it is not a guarantee
+  against every model error.
 
-### From Sources
+## 3. Key FDE Design Decisions
 
-![GitHub repo size](https://img.shields.io/github/repo-size/juice-shop/juice-shop.svg)
+### Ground prices in source data
 
-1. Install [node.js](#nodejs-version-compatibility)
-2. Run `git clone https://github.com/juice-shop/juice-shop.git --depth 1` (or
-   clone [your own fork](https://github.com/juice-shop/juice-shop/fork)
-   of the repository)
-3. Go into the cloned folder with `cd juice-shop`
-4. Run `npm install` (only has to be done before first start or when you change the source code)
-5. Run `npm start`
-6. Browse to <http://localhost:3000>
+Pricing is returned in typed product fields from the indexed Juice Shop
+records, rather than copied from generated text. The answer model is instructed
+to leave numeric prices to those fields, and the API rejects product IDs that
+were not retrieved. The index must be refreshed when the source catalog
+changes.
 
-### Packaged Distributions
+### Make the integration contract explicit
 
-[![GitHub release](https://img.shields.io/github/downloads/juice-shop/juice-shop/total.svg)](https://github.com/juice-shop/juice-shop/releases/latest)
-[![SourceForge](https://img.shields.io/sourceforge/dm/juice-shop?label=sourceforge%20downloads)](https://sourceforge.net/projects/juice-shop/)
-[![SourceForge](https://img.shields.io/sourceforge/dt/juice-shop?label=sourceforge%20downloads)](https://sourceforge.net/projects/juice-shop/)
+Pydantic validates incoming questions, catalog records, the model's internal
+draft, and the public response. This keeps the API contract inspectable in
+FastAPI's OpenAPI documentation and gives downstream clients stable field
+types.
 
-1. Install a 64bit [node.js](#nodejs-version-compatibility) on your Windows, MacOS or Linux machine
-2. Download `juice-shop-<version>_<node-version>_<os>_x64.zip` (or
-   `.tgz`) attached to
-   [latest release](https://github.com/juice-shop/juice-shop/releases/latest)
-3. Unpack and `cd` into the unpacked folder
-4. Run `npm start`
-5. Browse to <http://localhost:3000>
+### Keep the PoC modular
 
-> Each packaged distribution includes some binaries for `sqlite3` and
-> `libxmljs2` bound to the OS and node.js version which `npm install` was
-> executed on.
+Catalog access, indexing and retrieval, request/response schemas, API routes,
+and the Angular client are separated. A deployment can replace the catalog
+adapter or add enterprise integrations without coupling them to the widget.
 
-### Docker Container
+### Keep model scope narrow
 
-[![Docker Pulls](https://img.shields.io/docker/pulls/bkimminich/juice-shop.svg)](https://hub.docker.com/r/bkimminich/juice-shop)
-![Docker Stars](https://img.shields.io/docker/stars/bkimminich/juice-shop.svg)
-[![](https://images.microbadger.com/badges/image/bkimminich/juice-shop.svg)](https://microbadger.com/images/bkimminich/juice-shop
-"Get your own image badge on microbadger.com")
-[![](https://images.microbadger.com/badges/version/bkimminich/juice-shop.svg)](https://microbadger.com/images/bkimminich/juice-shop
-"Get your own version badge on microbadger.com")
+The model is given retrieved product context rather than asked to answer from
+general knowledge. Low-relevance queries are refused, and the internal
+structured draft distinguishes out-of-scope questions from questions the
+catalog cannot answer.
 
-1. Install [Docker](https://www.docker.com)
-2. Run `docker pull bkimminich/juice-shop`
-3. Run `docker run --rm -p 127.0.0.1:3000:3000 bkimminich/juice-shop`
-4. Browse to <http://localhost:3000> (on macOS and Windows browse to
-   <http://192.168.99.100:3000> if you are using docker-machine instead of the native docker installation)
+## 4. Project Structure
 
-### Vagrant
+PoC-specific files and integration points are shown below; the rest of the
+existing Juice Shop application source is omitted.
 
-1. Install [Vagrant](https://www.vagrantup.com/downloads.html) and
-   [Virtualbox](https://www.virtualbox.org/wiki/Downloads)
-2. Run `git clone https://github.com/juice-shop/juice-shop.git` (or
-   clone [your own fork](https://github.com/juice-shop/juice-shop/fork)
-   of the repository)
-3. Run `cd vagrant && vagrant up`
-4. Browse to [192.168.56.110](http://192.168.56.110)
+```text
+.
+├── .gitignore
+├── README.md
+├── package.json
+├── package-lock.json
+├── fde_assistant/
+│   ├── README.md
+│   ├── __init__.py
+│   ├── catalog.py
+│   ├── docker-compose.yml
+│   ├── ingest.py
+│   ├── main.py
+│   ├── requirements.txt
+│   ├── schemas.py
+│   ├── test_api.py
+│   └── vector_store.py
+└── frontend/src/
+    ├── app/
+    │   ├── Services/
+    │   │   ├── ai-assistant.service.spec.ts
+    │   │   └── ai-assistant.service.ts
+    │   ├── ai-assistant-widget/
+    │   │   ├── ai-assistant-widget.component.html
+    │   │   ├── ai-assistant-widget.component.scss
+    │   │   ├── ai-assistant-widget.component.spec.ts
+    │   │   └── ai-assistant-widget.component.ts
+    │   ├── app.component.html
+    │   └── app.component.ts
+    └── environments/
+        ├── environment.dev.ts
+        ├── environment.prod.ts
+        └── environment.ts
+```
 
-## Demo
+The root `.env.gemini` file is created locally and excluded by `.gitignore`;
+it is not part of the tracked project tree.
 
-Feel free to have a look at the latest version of OWASP Juice Shop:
-<http://demo.owasp-juice.shop>
+## 5. Quickstart & Local Setup
 
-> This is a deployment-test and sneak-peek instance only! You are __not
-> supposed__ to use this instance for your own hacking endeavours! No
-> guaranteed uptime! Guaranteed stern looks if you break it!
+### Prerequisites
 
-## Documentation
+- Git
+- Node.js and npm versions supported by the Juice Shop `package.json`
+- Python and pip
+- Docker Engine with Docker Compose
+- A Google Gemini API key with access to the configured embedding and
+  generation models
 
-### Node.js version compatibility
+### Clone and install
 
-![GitHub package.json dynamic](https://img.shields.io/github/package-json/cpu/juice-shop/juice-shop)
-![GitHub package.json dynamic](https://img.shields.io/github/package-json/os/juice-shop/juice-shop)
+```powershell
+git clone https://github.com/PiyushN-24/Juice-Shop-FDE-Demo.git
+cd Juice-Shop-FDE-Demo
+npm ci
 
-OWASP Juice Shop officially supports the following versions of
-[node.js](http://nodejs.org) in line with the official
-[node.js LTS schedule](https://github.com/nodejs/LTS) as close as possible. Docker images and packaged distributions are
-offered accordingly.
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r fde_assistant\requirements.txt
+```
 
-| node.js | Supported              | Tested             | [Packaged Distributions](#packaged-distributions) | [Docker images](#docker-container) from `master` | [Docker images](#docker-container) from `develop` |
-|:--------|:-----------------------|:-------------------|:--------------------------------------------------|:-------------------------------------------------|:--------------------------------------------------|
-| 26.x    | :heavy_check_mark:     | :heavy_check_mark: |                                                   |                                                  |                                                   |
-| 25.x    | ( :heavy_check_mark: ) | :x:                |                                                   |                                                  |                                                   |
-| 24.x    | :heavy_check_mark:     | :heavy_check_mark: | Windows (`x64`), MacOS (`x64`), Linux (`x64`)     | `latest` (`linux/amd64`, `linux/arm64`)          | `snapshot` (`linux/amd64`, `linux/arm64`)         |
-| 23.x    | :x:                    | :x:                |                                                   |                                                  |                                                   |
-| 22.x    | :heavy_check_mark:     | :heavy_check_mark: |                                                   |                                                  |                                                   |
-| <22.x   | :x:                    | :x:                |                                                   |                                                  |                                                   |
+On macOS or Linux, create and activate the virtual environment with:
 
-Juice Shop is automatically tested _only on the latest `.x` minor version_ of each node.js version mentioned above!
-There is no guarantee that older minor node.js releases will always work with Juice Shop!
-Please make sure you stay up to date with your chosen version.
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r fde_assistant/requirements.txt
+```
 
-### Troubleshooting
+### Configure Gemini and local services
 
-[![Gitter](http://img.shields.io/badge/gitter-join%20chat-1dce73.svg)](https://gitter.im/bkimminich/juice-shop)
+Create `.env.gemini` in the repository root. `GEMINI_API_KEY` is preferred;
+`API_KEY` is also accepted for existing local configurations.
 
-If you need help with the application setup please check 
-[our existing _Troubleshooting_](https://pwning.owasp-juice.shop/companion-guide/latest/part4/troubleshooting.html)
-guide. If this does not solve your issue please post your specific problem or question in the
-[Gitter Chat](https://gitter.im/bkimminich/juice-shop) where community members can best try to help you.
+```dotenv
+GEMINI_API_KEY=replace_with_your_Gemini_API_key
+JUICE_SHOP_API_URL=http://127.0.0.1:3000/api/Products
+CHROMA_HOST=127.0.0.1
+CHROMA_PORT=8001
+```
 
-:stop_sign: **Please avoid opening GitHub issues for support requests or questions!**
+Keep the real API key out of source control, screenshots, logs, and client-side
+configuration. The root `.gitignore` already excludes `.env.gemini`. The
+assistant loads it on the server; the Angular widget never receives the key.
 
-### Official companion guide
+Start the services in separate terminals, from the repository root:
 
-[![Write Goodreads Review](https://img.shields.io/badge/goodreads-write%20review-49557240.svg)](https://www.goodreads.com/review/edit/49557240)
+**Terminal 1 — Juice Shop**
 
-OWASP Juice Shop comes with an official companion guide eBook. It will give you a complete overview of all
-vulnerabilities found in the application including hints how to spot and exploit them. In the appendix you will even
-find complete step-by-step solutions to every challenge. Extensive documentation of
-[custom re-branding](https://pwning.owasp-juice.shop/companion-guide/latest/part4/customization.html),
-[CTF-support](https://pwning.owasp-juice.shop/companion-guide/latest/part4/ctf.html),
-[trainer's guide](https://pwning.owasp-juice.shop/companion-guide/latest/part4/trainers.html)
-and much more is also included.
+```powershell
+npm start
+```
 
-[Pwning OWASP Juice Shop](https://leanpub.com/juice-shop) is published under
-[CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/)
-and is available **for free** in PDF, Kindle and ePub format on LeanPub. You can also
-[browse the full content online](https://pwning.owasp-juice.shop)!
+The storefront and product API are served at `http://localhost:3000`.
 
-[<img alt="Pwning OWASP Juice Shop cover" src="https://raw.githubusercontent.com/juice-shop/pwning-juice-shop/master/docs/modules/ROOT/assets/images/cover.jpg" width="200"/>](https://leanpub.com/juice-shop)
-[<img alt="Pwning OWASP Juice Shop back cover" src="https://raw.githubusercontent.com/juice-shop/pwning-juice-shop/master/docs/modules/ROOT/assets/images/introduction/back.jpg" width="200"/>](https://leanpub.com/juice-shop)
+**Terminal 2 — ChromaDB**
 
-## Contributing
+```powershell
+docker compose -f fde_assistant\docker-compose.yml up -d
+```
 
-[![GitHub contributors](https://img.shields.io/github/contributors/juice-shop/juice-shop.svg)](https://github.com/juice-shop/juice-shop/graphs/contributors)
-[![JavaScript Style Guide](https://img.shields.io/badge/code%20style-standard-brightgreen.svg)](http://standardjs.com/)
-[![Crowdin](https://d322cqt584bo4o.cloudfront.net/owasp-juice-shop/localized.svg)](https://crowdin.com/project/owasp-juice-shop)
-![GitHub issues by-label](https://img.shields.io/github/issues/juice-shop/juice-shop/help%20wanted.svg)
-![GitHub issues by-label](https://img.shields.io/github/issues/juice-shop/juice-shop/good%20first%20issue.svg)
+ChromaDB is bound to `127.0.0.1:8001`; its data is stored in the persistent
+Docker volume `chroma_data`.
 
-We are always happy to get new contributors on board! Please check
-[CONTRIBUTING.md](CONTRIBUTING.md) to learn how to
-[contribute to our codebase](CONTRIBUTING.md#code-contributions) or the
-[translation into different languages](CONTRIBUTING.md#i18n-contributions)!
+**Terminal 3 — Index the current catalog**
 
-## References
+Run this after Juice Shop and ChromaDB are available, and again whenever the
+source catalog changes:
 
-Did you write a blog post, magazine article or do a podcast about or mentioning OWASP Juice Shop? Or maybe you held or
-joined a conference talk or meetup session, a hacking workshop or public training where this project was mentioned?
+```powershell
+python -B -m fde_assistant.ingest
+```
 
-Add it to our ever-growing list of [REFERENCES.md](REFERENCES.md) by forking and opening a Pull Request!
+The command fetches the configured Juice Shop product endpoint, validates the
+records, generates embeddings, and upserts the current products into ChromaDB.
+It also removes stale product IDs from the collection.
 
-## Merchandise
+**Terminal 4 — FastAPI**
 
-* On [Spreadshirt.com](http://shop.spreadshirt.com/juiceshop) and
-  [Spreadshirt.de](http://shop.spreadshirt.de/juiceshop) you can get some swag (Shirts, Hoodies, Mugs) with the official
-  OWASP Juice Shop logo
-* On
-  [StickerYou.com](https://www.stickeryou.com/products/owasp-juice-shop/794)
-  you can get variants of the OWASP Juice Shop logo as single stickers to decorate your laptop with. They can also print
-  magnets, iron-ons, sticker sheets and temporary tattoos.
+```powershell
+python -B -m uvicorn fde_assistant.main:app --host 127.0.0.1 --port 8000 --reload
+```
 
-## Donations
+The API is available at `http://127.0.0.1:8000`. Interactive OpenAPI docs are
+at <http://127.0.0.1:8000/docs>. The included storefront widget is available
+from Juice Shop and calls the assistant at `http://localhost:8000`.
 
-[![](https://img.shields.io/badge/support-owasp%20juice%20shop-blue)](https://owasp.org/donate/?reponame=www-project-juice-shop&title=OWASP+Juice+Shop)
+The local CORS allowlist includes `localhost` and `127.0.0.1` on ports `3000`
+and `4200`. The Angular environment files currently point to
+`http://localhost:8000`; update the frontend API URL and the backend CORS
+allowlist for any other deployment origin.
 
-The OWASP Foundation gratefully accepts donations via Stripe. Projects such as Juice Shop can then request reimbursement
-for expenses from the Foundation. If you'd like to express your support of the Juice Shop project, please make sure to
-tick the "Publicly list me as a supporter of OWASP Juice Shop" checkbox on the donation form. You can find our more
-about donations and how they are used here:
+### Run the tests
 
-<https://pwning.owasp-juice.shop/companion-guide/latest/part3/donations.html>
+The assistant tests mock external Gemini, ChromaDB, and Juice Shop calls:
 
-## Contributors
+```powershell
+python -B -m unittest discover -s fde_assistant -p "test_*.py" -v
+```
 
-The OWASP Juice Shop Project Leaders are:
+### Stop ChromaDB
 
-- [Björn Kimminich](https://github.com/bkimminich) aka `bkimminich` [![Keybase PGP](https://img.shields.io/keybase/pgp/bkimminich)](https://keybase.io/bkimminich)
-- [Jannik Hollenbach](https://github.com/J12934) aka `J12934`
+```powershell
+docker compose -f fde_assistant\docker-compose.yml down
+```
 
-For a list of all contributors to the OWASP Juice Shop please visit our
-[HALL_OF_FAME.md](HALL_OF_FAME.md).
+This keeps the `chroma_data` volume. Use `down -v` only when intentionally
+removing the persisted index.
 
-## Licensing
+## 6. API Usage & Examples
 
-[![license](https://img.shields.io/github/license/juice-shop/juice-shop.svg)](LICENSE)
+Base URL: `http://127.0.0.1:8000`. `curl.exe` is shown so the commands work in
+Windows PowerShell without invoking its `curl` alias.
 
-This program is free software: you can redistribute it and/or modify it under the terms of the [MIT license](LICENSE).
-OWASP Juice Shop and any contributions are Copyright © by Bjoern Kimminich & the OWASP Juice Shop contributors
-2014-2026.
+### `GET /health`
 
-![Juice Shop Logo](https://raw.githubusercontent.com/juice-shop/juice-shop/master/frontend/src/assets/public/images/JuiceShop_Logo_400px.png)
+Checks that the FastAPI process responds. It does not check Gemini, ChromaDB,
+or the Juice Shop dependency.
+
+```powershell
+curl.exe -sS http://127.0.0.1:8000/health
+```
+
+```json
+{"status":"ok"}
+```
+
+### `GET /api/products`
+
+Fetches the current catalog from `JUICE_SHOP_API_URL` rather than reading the
+ChromaDB snapshot.
+
+```powershell
+curl.exe -sS http://127.0.0.1:8000/api/products
+```
+
+Example item from the returned product array:
+
+```json
+{
+  "id": 1,
+  "name": "Apple Juice (1000ml)",
+  "description": "The all-time classic.",
+  "price": "1.99",
+  "deluxePrice": "0.99",
+  "image": "apple_juice.jpg"
+}
+```
+
+### `POST /api/assistant` — product inquiry
+
+`AssistantRequest.question` is a trimmed string with a maximum length of 2,000
+characters.
+
+```powershell
+curl.exe -sS -X POST http://127.0.0.1:8000/api/assistant -H "Content-Type: application/json" --data-raw '{"question":"Tell me about Apple Juice (1000ml)."}'
+```
+
+Example response:
+
+```json
+{
+  "answer": "Apple Juice (1000ml) is described as \"The all-time classic.\"",
+  "products": [
+    {
+      "id": 1,
+      "name": "Apple Juice (1000ml)",
+      "description": "The all-time classic.",
+      "price": "1.99",
+      "deluxePrice": "0.99",
+      "image": "apple_juice.jpg"
+    }
+  ],
+  "answerable": true
+}
+```
+
+### `POST /api/assistant` — pricing inquiry
+
+Numeric prices are returned in the `products` fields, not generated in the
+answer text. Juice Shop's product schema does not specify a currency, so the
+assistant does not infer or append one.
+
+```powershell
+curl.exe -sS -X POST http://127.0.0.1:8000/api/assistant -H "Content-Type: application/json" --data-raw '{"question":"What is the price of Apple Juice (1000ml)?"}'
+```
+
+Example response:
+
+```json
+{
+  "answer": "Verified prices are shown in the accompanying product results.",
+  "products": [
+    {
+      "id": 1,
+      "name": "Apple Juice (1000ml)",
+      "description": "The all-time classic.",
+      "price": "1.99",
+      "deluxePrice": "0.99",
+      "image": "apple_juice.jpg"
+    }
+  ],
+  "answerable": true
+}
+```
+
+The answer text is model-generated and can vary; product fields and prices in
+the examples reflect the catalog record. Decimal prices serialize as JSON
+strings. `deluxePrice` is the JSON alias for the Pydantic `deluxe_price` field.
+
+### Pydantic contracts
+
+| Model | Fields and validation | Used for |
+| --- | --- | --- |
+| `Product` | `id: int`, `name: str`, `description: str`, `price: Decimal`, `deluxe_price: Decimal` (JSON alias `deluxePrice`), `image: str`. Both prices must be non-negative and have no more than two decimal places. | Validating source records and returning product data. |
+| `AssistantRequest` | `question: str`, whitespace stripped, length 1–2,000. | Validating `POST /api/assistant`. |
+| `AssistantDraft` | `answer: str`, `product_ids: list[int]`, `answerable: bool`, `in_scope: bool`. | Validating Gemini's internal structured output; not returned directly. |
+| `AssistantResponse` | `answer: str`, `products: list[Product]`, `answerable: bool`. | Validating the public assistant response. |
+
+### Endpoints and errors
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /health` | Returns `{"status":"ok"}` when the API process is responsive. |
+| `GET /api/products` | Returns the current Juice Shop catalog. |
+| `POST /api/assistant` | Retrieves relevant indexed products and returns a grounded response. |
+
+Invalid request bodies return `422`. Missing Gemini configuration, unavailable
+ChromaDB, or unavailable catalog data return `503`. Gemini service errors or
+invalid model output return `502`. A question with no relevant product matches
+returns `200` with the fixed product-scope refusal, an empty `products` array,
+and `answerable: false`.
+
+## 7. Production Readiness Roadmap
+
+- **Connect authoritative enterprise systems:** Replace the demo Juice Shop
+  source with approved product catalog, pricing, CRM, or ERP APIs, with clear
+  ownership and field-level provenance.
+- **Guarantee freshness:** Add scheduled or event-driven incremental indexing,
+  versioned catalog snapshots, and explicit handling for price changes,
+  deleted products, and stale records.
+- **Harden deployment and access:** Add authentication and authorization,
+  tenant isolation where applicable, managed secrets, TLS, private networking,
+  deployment-specific frontend configuration, and a production CORS allowlist.
+- **Protect service capacity and spend:** Add rate limits, request-size limits,
+  quotas, timeouts, retry policies, and Gemini usage budgets.
+- **Add observability:** Instrument structured logs, metrics, traces, request
+  correlation IDs, retrieval scores, latency, and upstream dependency failures.
+  Avoid logging secrets or unnecessary customer data.
+- **Build automated quality gates:** Evaluate product retrieval, exact price
+  field consistency, unsupported-question refusal, out-of-scope prompts, and
+  prompt-injection resistance. Run these checks in CI against reviewed test
+  catalogs and model-version changes.
+- **Operationalize the service:** Package and deploy the API and ChromaDB with
+  health/readiness checks, backups, retention policies, dependency pinning,
+  capacity planning, and a documented rollback process.
+
+Until these controls and an approved production data source are in place, use
+this implementation only as a local or controlled PoC.
